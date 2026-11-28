@@ -2182,8 +2182,9 @@ def hodge_numbers_weighted(O: CICY_orientifold,backend: str="auto",check: bool=T
     - `check (bool)`: Whether to verify that the fan is complete, that both diamonds are those of pure Hodge structures,
       that X is smooth and chi(B), chi(X) agree with the orbit sums of `orientifold_fixed_locus`, that
       h^{p,0}(B)=(1,0,0,0) (sigma acts on the holomorphic 3-form by -1), that the odd Hodge numbers are non-negative, and
-      that h^{p,q}(X) equals the stringy Hodge numbers of the input complete intersection (`CICY.hodge_numbers`, which
-      needs a reflexive Gorenstein Cayley polytope); the last test detects toric data describing a different Calabi-Yau.
+      that h^{p,q}(X) equals the stringy Hodge numbers of the input complete intersection (`CICY.hodge_numbers` of
+      `O.input_cicy()`, which needs a reflexive Gorenstein Cayley polytope); the last test detects toric data describing
+      a different Calabi-Yau, e.g. after a refinement of the toric data.
       Defaults to `True`.
     - `method (str)`: "hypersurface" uses the closed formulas of `hodge_numbers_weighted_hypersurface`, as `FT_CY.CY_orientifold`:
       h^{1,1}_- from the interior points of the 2-faces of `O.polytope()` and of their dual faces, h^{2,1}_- from the
@@ -2236,9 +2237,9 @@ def hodge_numbers_weighted(O: CICY_orientifold,backend: str="auto",check: bool=T
             raise ValueError(f"B has h^(p,0) = {hB[:,0]}, expected (1,0,0,0).")
         if (h_odd<0).any():
             raise ValueError(f"Negative odd Hodge numbers:\n{h_odd}")
-        h_cicy=O.cicy().hodge_numbers()
+        h_cicy=O.input_cicy().hodge_numbers()
         if (hX!=h_cicy).any():
-            raise ValueError(f"The toric data of the orientifold describe a Calabi-Yau with Hodge numbers\n{hX}\nnot those of the CICY\n{h_cicy}.")
+            raise ValueError(f"The toric data of the orientifold describe a Calabi-Yau with Hodge numbers\n{hX}\nnot those of the input CICY\n{h_cicy}.")
     return {"h11+":int(hB[1,1]),"h11-":int(h_odd[1,1]),"h21+":int(hB[2,1]),"h21-":int(h_odd[2,1])}
 
 def O7_holomorphic_data(O: CICY_orientifold,check: bool=True,backend: str="auto",method: str="auto")->dict:

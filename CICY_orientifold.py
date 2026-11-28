@@ -58,7 +58,7 @@ class CICY_orientifold():
         """
         **Description:**
 
-        Constructs a `CICY_orientifold` object describing an O3/O7 orientifold of a Calabi-Yau complete intersection X = D^(1) ∩ ... ∩ D^(r) in a toric ambient variety, given as a `CICY` or by the inputs of a `CICY`, from which the `CICY` is constructed first. This generalizes `FT_CY.CY_orientifold`, which is the case r = 1. Unless the CICY has a fan, the rays are all nonzero lattice points of the polytope of the CICY (`CICY.polytope`), as for a `Polytope` given to `CY_orientifold`: the rays of the CICY (`CICY.vectors_ambient`) first, with their labels, followed by the remaining points, on which D^(1), ..., D^(r-1) get the support functions of their Newton polytopes and D^(r) the coefficient that makes the sum (1, ..., 1). The rays are orbifolded by the `Z_2` action `xi`, and the orientifold divisors L_1, ..., L_r on the orbifold, whose generic sections cut out B = X/sigma, are determined with `COF.O3O7_line_bundles`. Optionally, the construction resolves A1 singularities and attempts to refine the toric data so that L_1, ..., L_r and -6K_B = 6(1 - L_1 - ... - L_r) become Cartier and nef.
+        Constructs a `CICY_orientifold` object describing an O3/O7 orientifold of a Calabi-Yau complete intersection X = D^(1) ∩ ... ∩ D^(r) in a toric ambient variety, given as a `CICY` or by the inputs of a `CICY`, from which the `CICY` is constructed first. This generalizes `FT_CY.CY_orientifold`, which is the case r = 1. Unless the CICY has a fan, the rays are all nonzero lattice points of the polytope of the CICY (`CICY.polytope`), as for a `Polytope` given to `CY_orientifold`: the rays of the CICY (`CICY.vectors_ambient`) first, with their labels, followed by the remaining points, on which D^(1), ..., D^(r-1) get the support functions of their Newton polytopes and D^(r) the coefficient that makes the sum (1, ..., 1). The rays are orbifolded by the `Z_2` action `xi`, and the orientifold divisors L_1, ..., L_r on the orbifold, whose generic sections cut out B = X/sigma, are determined with `COF.O3O7_line_bundles`. Optionally, the construction resolves A1 singularities and attempts to refine the toric data so that L_1, ..., L_r and -6K_B = 6(1 - L_1 - ... - L_r) become Cartier and nef. If this refinement succeeds, `cicy()` is replaced by the Calabi-Yau complete intersection of the refined toric data: the `CICY` on the refined rays `vectors_CY_ambient()` with the pull-backs D^(a)_j = r_j L_a,j of the orbifold divisors (r_j the rescalings of the rays under the orbifold map, see `COF.toric_orbifold`). The `CICY` the orientifold was initialized with remains available as `input_cicy()`.
 
         **Arguments:**
 
@@ -69,11 +69,11 @@ class CICY_orientifold():
         - `parities (ArrayLike | None)`: The parities eps_a in {0, 1} under the orientifold action of the monomials of the r defining equations, with odd sum (see `COF.O3O7_line_bundles`). For r = 1 the only choice is (1). For r > 1 different choices give different orientifolds. If `None`, the first regular choice is used, with a warning if there are several. Defaults to `None`.
 
         - `divisors (ArrayLike | None)`: The defining divisors of the CICY, one coefficient vector per row, if toric data are given instead of a `CICY`; `None` then gives the anticanonical hypersurface (see `CICY`). Must be `None` if a `CICY` is given. Defaults to `None`.
-        - `keep_all (bool)`: Whether the CICY keeps all given rays instead of only those whose divisors intersect it (see `CICY`). Only used if toric data are given instead of a `CICY`. It only affects `cicy()` and the order of the rays, since the orientifold uses all nonzero points of the polytope anyway. Defaults to `False`.
+        - `keep_all (bool)`: Whether the CICY keeps all given rays instead of only those whose divisors intersect it (see `CICY`). Only used if toric data are given instead of a `CICY`. It only affects `input_cicy()` and the order of the rays, since the orientifold uses all nonzero points of the polytope anyway. Defaults to `False`.
 
         **Raises:**
 
-        - `ValueError`: Raised if `xi` is required but not provided, if `parities` is invalid, if `divisors` are given together with a `CICY`, or by `CICY` for invalid toric data.
+        - `ValueError`: Raised if `xi` is required but not provided, if `parities` is invalid, if `divisors` are given together with a `CICY`, by `CICY` for invalid toric data, or if the refined toric data of a nef decomposition do not define a Calabi-Yau complete intersection, i.e. the pull-backs of the orbifold divisors do not sum to the anticanonical divisor. The refinement only adds rays on which they do if 0 is an interior point of the Minkowski sum of the Newton polytopes of the invariant equations.
         - `TypeError`: Raised by `CICY` if the toric data have an unsupported type.
 
         **Returns:**
@@ -81,11 +81,12 @@ class CICY_orientifold():
         - `None`
 
         """
-        self.__p = None
         self.__cicy = None
+        self.__input_cicy = None
+        # whether `cicy()` still has to set `CY_ambient_toric_fan()` on the CICY of the refined toric data
+        self.__cicy_fan_pending = False
         self.__toric_fan = None
         self.__xi = None
-        self._original_verts=None
         self.__orbifold_toric_fan = None
         self.__n_separating_rays = 0
         self.__orbifold_divisors = None
@@ -120,8 +121,7 @@ class CICY_orientifold():
             else:
                 raise ValueError("If the polytope of the CICY is not trilayer, xi has to be defined")
         self.__cicy = cicy
-        self.__p = cicy.polytope()
-        self._original_verts=self.__p.vertices()
+        self.__input_cicy = cicy
         pts = cicy.vectors_ambient()
         divisors = cicy.divisors()
         # the Newton polytopes of `divisors` on `pts` that the CICY already has (`None` for those it does not have): they are passed to `COF.O3O7_line_bundles`, which constructs the others
@@ -132,14 +132,14 @@ class CICY_orientifold():
             polytopes_CY = cicy.newton_polytopes()
         else:
             # as `CY_orientifold` for a `Polytope`, the orientifold is constructed from all nonzero points of the polytope of the CICY: rays the CICY dropped miss X, but their constraints on the Newton polytope of -6K_B on the orbifold are not implied by the others. The rays of the CICY come first, so their labels are kept
-            all_pts = np.asarray(self.__p.points(), dtype=int)
+            all_pts = np.asarray(cicy.polytope().points(), dtype=int)
             extra = COF.row_difference(all_pts[all_pts.any(axis=1)], pts)
             # on the new rays D^(1), ..., D^(r-1) get the support functions of their Newton polytopes, so that their sections do not change, and D^(r) is fixed by the sum (1, ..., 1); for a nef partition of a reflexive polytope this is its support function as well, and for r = 1 it is 1
             if len(extra) == 0:
                 polytopes_CY = cicy.newton_polytopes()
             else:
                 # the new rays do not change the Newton polytopes of D^(1), ..., D^(r-1), on which they have the support functions, but in general that of D^(r). For r = 1, D^(1) = (1, ..., 1) and the new rays do not change its Newton polytope if the rays of the CICY contain the vertices of its polytope, whose inequalities imply those of all its other points
-                last_unchanged = len(divisors) == 1 and bool((divisors == 1).all()) and len(COF.row_difference(np.asarray(self._original_verts, dtype=int), pts)) == 0
+                last_unchanged = len(divisors) == 1 and bool((divisors == 1).all()) and len(COF.row_difference(np.asarray(cicy.polytope().vertices(), dtype=int), pts)) == 0
                 polytopes_cicy = cicy.newton_polytopes() if len(divisors) > 1 or last_unchanged else None
                 monomials = [np.asarray(P.points(), dtype=int).reshape(-1, pts.shape[1]) for P in polytopes_cicy[:-1]] if polytopes_cicy is not None else []
                 if all(len(m) > 0 for m in monomials):
@@ -161,6 +161,8 @@ class CICY_orientifold():
         self.__regular = orbifold_divisors is not None and not degenerate
         orbifold_pts_unrefined, orbifold_divisors_unrefined = orbifold_pts, orbifold_divisors
         partition_shifts = None
+        # the rescalings r_j of the refined rays under the orbifold map, if the toric data are refined by a nef decomposition
+        refined_rescalings = None
 
         if self.__regular:
             if construct_nef_decomposition:
@@ -172,7 +174,8 @@ class CICY_orientifold():
                     self.__Newton_Polytopes = NPs_orbifold
                     # the normal fan of the Minkowski sum refines the normal fans of all Newton polytopes, and its support function is the sum of theirs, so COF.normal_fan treats the sum like the single Newton polytope of a hypersurface
                     NP_sum = reduce(lambda P, Q: P.minkowski_sum(Q), NPs_orbifold)
-                    if NP_sum.minkowski_sum(KB_multiplier).dim() == self.__dim:
+                    # the Minkowski sum of NP_sum and KB_multiplier has the dimension of the span of the edge directions of both; constructing it as a `Polytope` would enumerate all its lattice points
+                    if np.linalg.matrix_rank(np.vstack([np.asarray(P.vertices(), dtype=int) - np.asarray(P.vertices()[0], dtype=int) for P in (NP_sum, KB_multiplier)])) == self.__dim:
                         orbifold_pts_refined, refined_weights, normal_fan = COF.normal_fan([NP_sum, KB_multiplier], np.array([self._multiplier, 1, self._multiplier]), maximal_refinement=True, triangulate_refinement=False, return_unrefined_fan=True)
                         if orbifold_pts_refined is not None:
                             self.__yields_nef_decomposition = True
@@ -193,7 +196,10 @@ class CICY_orientifold():
                             refined_weights=refined_weights[inds]
                             Lambda_inv=np.linalg.inv(Lambda)
                             self.__CY_ambient_pts=COF.make_rows_integer((Lambda_inv@orbifold_pts_refined.T).T)
-                            self.__p=None
+                            # Lambda v_j = r_j u_j for the primitive refined rays v_j and the primitive orbifold rays u_j, as in `COF.toric_orbifold`
+                            refined_rescalings=np.gcd.reduce(self.__CY_ambient_pts@Lambda.T,axis=1)
+                            if (self.__CY_ambient_pts@Lambda.T!=refined_rescalings[:,None]*orbifold_pts_refined).any():
+                                raise RuntimeError("The refined rays are not the preimages of the refined orbifold rays.")
                             self.__toric_fan=None
                             orbifold_pts = orbifold_pts_refined
                             orbifold_divisors = refined_divisors[:, inds]
@@ -209,6 +215,14 @@ class CICY_orientifold():
                 self.__yields_partition=True
             else:
                 self.__yields_partition=False
+            if refined_rescalings is not None:
+                # the Calabi-Yau of the refined toric data is cut out by the pull-backs D^(a)_j = r_j L_a,j of the orbifold divisors: `COF.O3O7_line_bundles` defines L_a = (pts@m_a + D^(a))/r, and the shift to the partition is a principal divisor upstairs as well. `keep_all` keeps the rays in the order of `vectors_orbifold()`; the fan is set by `cicy()`
+                try:
+                    self.__cicy = CICY(self.__CY_ambient_pts, refined_rescalings*orbifold_divisors, keep_all=True)
+                except ValueError as e:
+                    raise ValueError("The refined rays and the pull-backs r_j L_a,j of the orbifold divisors do not define a Calabi-Yau complete intersection. "
+                                     "The refinement only adds rays on which they sum to the anticanonical divisor if 0 is an interior point of the Minkowski sum of the Newton polytopes of the invariant equations.") from e
+                self.__cicy_fan_pending = True
         else:
             self.__yields_nef_decomposition=False
             self.__yields_partition=False
@@ -312,7 +326,7 @@ class CICY_orientifold():
         """
         **Description:**
 
-        Returns the toric fan before orbifolding. If the CICY had no fan at initialization, one is constructed: from the cones of the orbifold toric fan if the construction yields a nef decomposition, and otherwise by triangulating the ambient vector configuration.
+        Returns the toric fan before orbifolding. If the CICY had no fan at initialization, one is constructed: from the cones of the orbifold toric fan if the construction yields a nef decomposition, and otherwise by triangulating the ambient vector configuration. If the toric data were refined by a nef decomposition, this is the fan of `cicy()`.
 
         **Returns:**
 
@@ -330,7 +344,7 @@ class CICY_orientifold():
         """
         **Description:**
 
-        Computes and caches the orientifold-even and -odd Hodge numbers `h^{1,1}_+`, `h^{1,1}_-`, `h^{2,1}_+`, `h^{2,1}_-` of the Calabi-Yau threefold complete intersection via `COF.hodge_numbers_weighted`: h^{p,q}_+ = h^{p,q}(B) and h^{p,q}_- = h^{p,q}(X) - h^{p,q}(B), both from the orbit stratification of the orbifold. Its checks compare h^{p,q}(X) with the stringy Hodge numbers of the CICY (`CICY.hodge_numbers`), which need a reflexive Gorenstein Cayley polytope. For a hypersurface in a reflexive polytope of dimension 4 the closed formulas of `COF.hodge_numbers_weighted_hypersurface` are used by default instead (see `method`).
+        Computes and caches the orientifold-even and -odd Hodge numbers `h^{1,1}_+`, `h^{1,1}_-`, `h^{2,1}_+`, `h^{2,1}_-` of the Calabi-Yau threefold complete intersection via `COF.hodge_numbers_weighted`: h^{p,q}_+ = h^{p,q}(B) and h^{p,q}_- = h^{p,q}(X) - h^{p,q}(B), both from the orbit stratification of the orbifold. Its checks compare h^{p,q}(X) with the stringy Hodge numbers of the input CICY (`input_cicy().hodge_numbers()`), which need a reflexive Gorenstein Cayley polytope. For a hypersurface in a reflexive polytope of dimension 4 the closed formulas of `COF.hodge_numbers_weighted_hypersurface` are used by default instead (see `method`).
 
         **Arguments:**
 
@@ -354,14 +368,30 @@ class CICY_orientifold():
         """
         **Description:**
 
-        Returns the `CICY` used to initialize the orientifold, or constructed from the toric data given at initialization. Its rays (`CICY.vectors_ambient`) are the first rows of the rays the orientifold was constructed from, which also contain the other nonzero points of `CICY.polytope` if the CICY has no fan. If the toric data were refined by a nef decomposition, its rays differ from `vectors_CY_ambient()`.
+        Returns the Calabi-Yau complete intersection X of the orientifold. Unless the toric data were refined by a nef decomposition, this is `input_cicy()`. Otherwise it is the `CICY` of the refined toric data: its rays are `vectors_CY_ambient()`, in the same order (the preimages of `vectors_orbifold()`), its divisors are the pull-backs D^(a)_j = r_j L_a,j of the orbifold divisors `divisors()`, shifted by the `CICY` to sum to the anticanonical divisor (and to a partition if possible), and its fan is `CY_ambient_toric_fan()`, which is constructed and set on the first call.
 
         **Returns:**
 
         - `CICY`: The Calabi-Yau complete intersection.
 
         """
+        if self.__cicy_fan_pending:
+            self.__cicy.set_fan(self.CY_ambient_toric_fan())
+            self.__cicy_fan_pending = False
         return self.__cicy
+
+    def input_cicy(self) -> CICY:
+        """
+        **Description:**
+
+        Returns the `CICY` used to initialize the orientifold, or constructed from the toric data given at initialization. Its rays (`CICY.vectors_ambient`) are the first rows of the rays the orientifold was constructed from, which also contain the other nonzero points of `CICY.polytope` if the CICY has no fan. If the toric data were refined by a nef decomposition, `cicy()` is the `CICY` of the refined toric data instead, and the rays of this one differ from `vectors_CY_ambient()`.
+
+        **Returns:**
+
+        - `CICY`: The Calabi-Yau complete intersection given at initialization.
+
+        """
+        return self.__input_cicy
 
     def vectors_orbifold(self, c: ArrayLike | None = None) -> np.ndarray:
         """
@@ -387,7 +417,7 @@ class CICY_orientifold():
         """
         **Description:**
 
-        Returns all rays of the toric ambient space before orbifolding, or only those with labels specified by `c`. Labels are one-indexed.
+        Returns all rays of the toric ambient space before orbifolding, or only those with labels specified by `c`. Labels are one-indexed. If the toric data were refined by a nef decomposition, these are the rays of `cicy()`.
 
         **Arguments:**
 
@@ -602,16 +632,14 @@ class CICY_orientifold():
         """
         **Description:**
 
-        Returns the polytope of the CICY used to initialize the orientifold (`CICY.polytope`). If the toric data were refined by a nef decomposition, the polytope is constructed as the convex hull of the Calabi-Yau ambient vectors and cached.
+        Returns the polytope of `cicy()` (`CICY.polytope`), without constructing its fan: the polytope of `input_cicy()`, or, if the toric data were refined by a nef decomposition, the convex hull of the refined rays `vectors_CY_ambient()`.
 
         **Returns:**
 
-        - `Polytope`: The polytope of the CICY, or the convex hull of the ambient vectors.
+        - `Polytope`: The polytope of the CICY.
 
         """
-        if self.__p is None:
-            self.__p=Polytope(self.__CY_ambient_pts)
-        return self.__p
+        return self.__cicy.polytope()
 
     def intersection_numbers_orbifold(self) -> dict[tuple[int, ...], float]:
         """

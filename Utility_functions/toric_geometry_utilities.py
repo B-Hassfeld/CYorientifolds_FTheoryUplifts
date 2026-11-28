@@ -8,6 +8,8 @@ import ppl
 from scipy.optimize import linprog
 from numpy.typing import ArrayLike
 from cytools import Cone, Polytope, h_polytope
+from cytools.polytope import poly_v_to_h
+from cytools.utils import lll_reduce
 from cytools.vector_config import VectorConfiguration
 from cytools.vector_config.fan import Fan
 from .fan_utilities import get_lower_dimensional_cones, make_simplicial, refine_fan
@@ -150,6 +152,36 @@ def is_effective(points: ArrayLike,weights: ArrayLike)->bool:
     except ValueError:
         return False
 
+def _hull_data(points: ArrayLike)->tuple[np.ndarray,np.ndarray]:
+    """
+    **Description:**
+    Computes the vertices and inequalities of the convex hull of lattice points without enumerating its lattice points,
+    which the constructor of `Polytope` always does (and which dominates for large polytopes, e.g. Minkowski sums with
+    -6K_B in five dimensions). For a full-dimensional hull the inequalities are computed exactly as in
+    `Polytope._process_points`: the points are LLL-reduced (`lll_reduce`), the hull is computed with the default
+    backend of `Polytope` (PPL up to dimension 4, PALP above, `poly_v_to_h`), and the inequalities are mapped back. So
+    they are those of `Polytope(points).inequalities()`, in the same order. The vertices are the points at which the
+    saturated inequalities have full rank, in the order of `points` (`Polytope.vertices` sorts them by labels instead).
+    Otherwise `Polytope(points)` is used.
+    **Arguments:**
+    - `points (ArrayLike)`: Distinct integer points, one per row.
+    **Returns:**
+    - `tuple[np.ndarray,np.ndarray]`: The vertices, one per row, and the inequalities, one row (c,c_0) per inequality
+      c.x+c_0>=0, as returned by `Polytope.inequalities`.
+    """
+    pts=np.asarray(points,dtype=int)
+    n=pts.shape[1]
+    if np.linalg.matrix_rank(pts[1:]-pts[0])<n:
+        p=Polytope(pts)
+        return p.vertices(),p.inequalities()
+    pts_optimal,(transf_mat,_)=lll_reduce(pts,transform=True)
+    ineqs_optimal,_=poly_v_to_h(pts_optimal,"ppl" if n<=4 else "palp")
+    ineqs=np.array(ineqs_optimal,dtype=int)
+    ineqs[:,:-1]=(np.asarray(transf_mat,dtype=int).T@ineqs[:,:-1].T).T
+    saturated=(ineqs[:,:-1]@pts.T+ineqs[:,-1:])==0
+    vertices=pts[[saturated[:,i].sum()>=n and np.linalg.matrix_rank(ineqs[saturated[:,i],:-1])==n for i in range(len(pts))]]
+    return vertices,ineqs
+
 @overload
 def normal_fan(polytopes: Polytope|list[Polytope],inequalities: ArrayLike|None=...,maximal_refinement: Literal[False]=...,triangulate_refinement: bool=...,return_unrefined_fan: bool=...)->tuple[Fan,np.ndarray,list[list[int]]]: ...
 
@@ -185,13 +217,14 @@ def normal_fan(polytopes: Polytope|list[Polytope],inequalities: ArrayLike|None=N
     """
     if type(polytopes)==type([]):
         msum_vertices=nested_sum([p.vertices() for p in polytopes])
-        p=Polytope(np.unique(flatten(msum_vertices,len(polytopes)-1),axis=0))
-        vertex_split=np.array([np.array(np.where(np.all(np.array(msum_vertices)-v==0,axis=-1))).T[0] for v in p.vertices()])
+        # only the vertices and inequalities of the Minkowski sum are needed, not its lattice points (`_hull_data`); the inequalities are those of `Polytope`, so the rays of the normal fan keep their order
+        vertices,ineqs=_hull_data(np.unique(flatten(msum_vertices,len(polytopes)-1),axis=0))
+        vertex_split=np.array([np.array(np.where(np.all(np.array(msum_vertices)-v==0,axis=-1))).T[0] for v in vertices])
     else:
-        p=polytopes
-        weights=p.inequalities().T[-1]
-    hyperplane_saturations=[p.inequalities()[np.where(x==0)[0]] for x in (np.vstack([p.vertices().T,[1]*len(p.vertices())]).T@(p.inequalities().T))]
-    normal_fan_edges=np.delete(p.inequalities().T,-1,0).T
+        vertices,ineqs=polytopes.vertices(),polytopes.inequalities()
+        weights=ineqs.T[-1]
+    hyperplane_saturations=[ineqs[np.where(x==0)[0]] for x in (np.vstack([vertices.T,[1]*len(vertices)]).T@(ineqs.T))]
+    normal_fan_edges=np.delete(ineqs.T,-1,0).T
     normal_fan_vc=VectorConfiguration(normal_fan_edges)
     cones=[[int(np.where(np.all(normal_fan_edges-x==0,axis=1))[0][0])+1 for x in np.delete(s.T,-1,0).T] for s in hyperplane_saturations]
     n_fan=Fan(vc=normal_fan_vc,cones=cones)
@@ -214,7 +247,7 @@ def normal_fan(polytopes: Polytope|list[Polytope],inequalities: ArrayLike|None=N
             return (None,None,None)
         else:
             return (None,None)
-    maximal_blow_ups=[h_polytope.HPolytope(np.vstack([[np.concatenate([np.delete(inequalities,-1,0)@np.array([polytopes[j].vertices()[x] for j,x in enumerate(vertex_split[i])]),[inequalities[-1]]])],np.vstack([(p.vertices()-m).T,[0]*len(p.vertices())]).T ])).points() for i,m in enumerate(p.vertices())]
+    maximal_blow_ups=[h_polytope.HPolytope(np.vstack([[np.concatenate([np.delete(inequalities,-1,0)@np.array([polytopes[j].vertices()[x] for j,x in enumerate(vertex_split[i])]),[inequalities[-1]]])],np.vstack([(vertices-m).T,[0]*len(vertices)]).T ])).points() for i,m in enumerate(vertices)]
     maximal_blow_ups=[np.unique([np.rint(x/np.gcd.reduce(x)).astype(int) for x in np.delete(b,np.where(np.all(b==0,axis=1))[0][0],0)],axis=0) for b in maximal_blow_ups]
     all_vectors=np.unique(np.array([y for x in maximal_blow_ups for y in x]),axis=0)
     all_weights=np.array([-np.array([(pol.vertices()[vertex_split[np.where([np.any(np.all(y-x==0,axis=-1)) for y in maximal_blow_ups])[0][0]][j]])@x for x in all_vectors]) for j,pol in enumerate(polytopes)])
