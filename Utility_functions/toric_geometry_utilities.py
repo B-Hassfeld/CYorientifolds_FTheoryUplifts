@@ -1,6 +1,8 @@
 import math
+import sys
 import warnings
 from collections.abc import Iterable, Mapping, Sequence
+from contextlib import contextmanager
 from itertools import combinations, product
 from typing import Any, Literal, overload
 import numpy as np
@@ -14,6 +16,86 @@ from cytools.vector_config import VectorConfiguration
 from cytools.vector_config.fan import Fan
 from .fan_utilities import get_lower_dimensional_cones, make_simplicial, refine_fan
 # Functions that live in Uplift_functions (which imports this module) are imported inside the functions using them.
+try:
+    # the compiled lattice point enumeration that CYTools uses for `Polytope.points`
+    from latticepts import box_enum as _box_enum
+except ImportError:
+    _box_enum=None
+# the module in which `HPolytope` is defined: its constructor looks up `lattice_points` there at call time
+_HPOLYTOPE_MODULE=sys.modules[h_polytope.HPolytope.__module__]
+_HPOLYTOPE_LATTICE_POINTS=getattr(_HPOLYTOPE_MODULE,"lattice_points",None)
+
+def _box_lattice_points(verts: ArrayLike,ineqs: ArrayLike)->list[list[int]]:
+    """
+    **Description:**
+    Drop-in replacement for `lattice_points` of `cytools.h_polytope`, which `HPolytope` calls for polytopes with rational
+    vertices and for those whose inequalities all have the constant term 1 (even if their vertices are integral). That
+    function tests every point of the bounding box of the vertices in a Python loop. Here the same points, the integer
+    points x of that box with ineqs[:,:-1] @ x + ineqs[:,-1] >= 0, are enumerated with the compiled `latticepts.box_enum`
+    (Kannan's algorithm, which CYTools also uses for `Polytope.points`), first counted and then written into a buffer of
+    exactly that size, and returned in the same (lexicographic) order. `lattice_points` itself is used if `box_enum` is
+    not available or fails, or if the inequalities are not integral or do not fit into 32 bits.
+    **Arguments:**
+    - `verts (ArrayLike)`: The real vertices of the polytope, one per row.
+    - `ineqs (ArrayLike)`: The inequalities, one row (c,c_0) per inequality c.x+c_0>=0.
+    **Returns:**
+    - `list[list[int]]`: The lattice points, as returned by `lattice_points`.
+    """
+    verts=np.asarray(verts,dtype=float)
+    ineqs=np.asarray(ineqs)
+    box_min=np.ceil(np.min(verts,axis=0)).astype(np.int64)
+    box_max=np.floor(np.max(verts,axis=0)).astype(np.int64)
+    if (box_min>box_max).any():
+        return []
+    d=len(box_min)
+    # the box as the inequalities x >= box_min and -x >= -box_max, so that the points are exactly those of `lattice_points`
+    H=np.vstack([ineqs[:,:-1],np.eye(d),-np.eye(d)])
+    rhs=np.concatenate([-ineqs[:,-1],box_min,-box_max])
+    B=int(max(np.abs(box_min).max(),np.abs(box_max).max()))
+    exact=np.array_equal(H,np.rint(H)) and np.array_equal(rhs,np.rint(rhs)) and max(np.abs(H).max(),np.abs(rhs).max(),B)<2**31
+    if _box_enum is None or not exact:
+        return _HPOLYTOPE_LATTICE_POINTS(verts,ineqs)
+    H=np.ascontiguousarray(np.rint(H),dtype=np.int32)
+    rhs=np.ascontiguousarray(np.rint(rhs),dtype=np.int32)
+    count,status,_=_box_enum(B,H,rhs,1,count_only=True)
+    if status!=0:
+        return _HPOLYTOPE_LATTICE_POINTS(verts,ineqs)
+    if count==0:
+        return []
+    pts,status,_=_box_enum(B,H,rhs,count)
+    if status!=0 or len(pts)!=count:
+        return _HPOLYTOPE_LATTICE_POINTS(verts,ineqs)
+    return np.unique(np.asarray(pts,dtype=np.int64),axis=0).tolist()
+
+@contextmanager
+def _fast_hpolytope_lattice_points():
+    """
+    **Description:**
+    Context in which `HPolytope` enumerates lattice points with `_box_lattice_points` instead of its Python loop over the
+    bounding box (`lattice_points` of `cytools.h_polytope`), which gives the same points in the same order, so the
+    `HPolytope` is the same. The original function is restored on exit.
+    """
+    if _HPOLYTOPE_LATTICE_POINTS is None:
+        yield
+        return
+    _HPOLYTOPE_MODULE.lattice_points=_box_lattice_points
+    try:
+        yield
+    finally:
+        _HPOLYTOPE_MODULE.lattice_points=_HPOLYTOPE_LATTICE_POINTS
+
+def _hpolytope(ineqs: ArrayLike)->h_polytope.HPolytope:
+    """
+    **Description:**
+    `h_polytope.HPolytope(ineqs)`, with its lattice points enumerated by the compiled `_box_lattice_points` instead of a
+    Python loop (`_fast_hpolytope_lattice_points`). The result is the same `HPolytope`.
+    **Arguments:**
+    - `ineqs (ArrayLike)`: The inequalities, one row (c,c_0) per inequality c.x+c_0>=0.
+    **Returns:**
+    - `h_polytope.HPolytope`: The polytope (the convex hull of its lattice points).
+    """
+    with _fast_hpolytope_lattice_points():
+        return h_polytope.HPolytope(ineqs)
 
 def linebundle_weights_from_Newton_Polytope(vectors: np.ndarray,Newton_polytope: Polytope)->np.ndarray:
     """
@@ -205,7 +287,7 @@ def normal_fan(polytopes: Polytope|list[Polytope],inequalities: ArrayLike|None=N
     **Description:**
     Constructs the normal fan of a lattice polytope, or of the Minkowski sum of a list of lattice polytopes. Optionally constructs a maximal refinement subject to the specified inequalities.
     **Arguments:**
-    - `polytopes (Polytope|list[Polytope])`: A lattice polytope, or a list of lattice polytopes whose Minkowski sum is used. The maximal refinement requires a list.
+    - `polytopes (Polytope|list[Polytope])`: A lattice polytope, or a list of lattice polytopes whose Minkowski sum is used. The maximal refinement requires a list. The polytopes of a list may also be given by their vertices (one per row), since only these are used (e.g. from `newton_polytope_vertices` or `minkowski_sum_vertices`, which do not enumerate lattice points); the result does not depend on the order of the vertices.
     - `inequalities (ArrayLike|None)`: Inequality data used for maximal refinement. Required if `maximal_refinement=True`. Defaults to `None`.
     - `maximal_refinement (bool)`: Whether to construct the maximal refinement. Defaults to `False`.
     - `triangulate_refinement (bool)`: Whether to triangulate the refined vector configuration. Defaults to `False`.
@@ -216,7 +298,8 @@ def normal_fan(polytopes: Polytope|list[Polytope],inequalities: ArrayLike|None=N
     - `tuple[Fan,np.ndarray,list[list[int]]]|tuple[np.ndarray,np.ndarray]|tuple[np.ndarray,np.ndarray,Fan]|tuple[Fan,np.ndarray]|tuple[Fan,np.ndarray,Fan]|tuple[None,None]|tuple[None,None,None]`: If `maximal_refinement=False`: `(fan, weights, cones)` with the (triangulated) normal fan, the line-bundle weights and its maximal cones as lists of one-indexed ray labels. Otherwise `(vectors, weights)` (refined ray vectors) if `triangulate_refinement=False`, or `(refined_fan, weights)` if `triangulate_refinement=True`, each followed by the unrefined normal fan if `return_unrefined_fan=True`; all entries are `None` if the inequalities cannot be satisfied.
     """
     if type(polytopes)==type([]):
-        msum_vertices=nested_sum([p.vertices() for p in polytopes])
+        polytope_vertices=[np.asarray(p.vertices() if hasattr(p,"vertices") else p,dtype=int) for p in polytopes]
+        msum_vertices=nested_sum(polytope_vertices)
         # only the vertices and inequalities of the Minkowski sum are needed, not its lattice points (`_hull_data`); the inequalities are those of `Polytope`, so the rays of the normal fan keep their order
         vertices,ineqs=_hull_data(np.unique(flatten(msum_vertices,len(polytopes)-1),axis=0))
         vertex_split=np.array([np.array(np.where(np.all(np.array(msum_vertices)-v==0,axis=-1))).T[0] for v in vertices])
@@ -230,7 +313,7 @@ def normal_fan(polytopes: Polytope|list[Polytope],inequalities: ArrayLike|None=N
     n_fan=Fan(vc=normal_fan_vc,cones=cones)
     if type(polytopes)==type([]):
         vertices_to_vertices_map=[vertex_split[np.where([i in c for c in cones])[0][0]] for i in range(1,len(normal_fan_edges)+1)]
-        weights=np.array([-np.array([polytopes[j].vertices()[x] for j,x in enumerate(pointers)])@(normal_fan_edges[i]) for i,pointers in enumerate(vertices_to_vertices_map)])
+        weights=np.array([-np.array([polytope_vertices[j][x] for j,x in enumerate(pointers)])@(normal_fan_edges[i]) for i,pointers in enumerate(vertices_to_vertices_map)])
     if not maximal_refinement:
         return (normal_fan_vc.triangulate(cells=cones),weights,cones)
     if type(inequalities)==type(None):
@@ -247,10 +330,10 @@ def normal_fan(polytopes: Polytope|list[Polytope],inequalities: ArrayLike|None=N
             return (None,None,None)
         else:
             return (None,None)
-    maximal_blow_ups=[h_polytope.HPolytope(np.vstack([[np.concatenate([np.delete(inequalities,-1,0)@np.array([polytopes[j].vertices()[x] for j,x in enumerate(vertex_split[i])]),[inequalities[-1]]])],np.vstack([(vertices-m).T,[0]*len(vertices)]).T ])).points() for i,m in enumerate(vertices)]
+    maximal_blow_ups=[_hpolytope(np.vstack([[np.concatenate([np.delete(inequalities,-1,0)@np.array([polytope_vertices[j][x] for j,x in enumerate(vertex_split[i])]),[inequalities[-1]]])],np.vstack([(vertices-m).T,[0]*len(vertices)]).T ])).points() for i,m in enumerate(vertices)]
     maximal_blow_ups=[np.unique([np.rint(x/np.gcd.reduce(x)).astype(int) for x in np.delete(b,np.where(np.all(b==0,axis=1))[0][0],0)],axis=0) for b in maximal_blow_ups]
     all_vectors=np.unique(np.array([y for x in maximal_blow_ups for y in x]),axis=0)
-    all_weights=np.array([-np.array([(pol.vertices()[vertex_split[np.where([np.any(np.all(y-x==0,axis=-1)) for y in maximal_blow_ups])[0][0]][j]])@x for x in all_vectors]) for j,pol in enumerate(polytopes)])
+    all_weights=np.array([-np.array([(pol[vertex_split[np.where([np.any(np.all(y-x==0,axis=-1)) for y in maximal_blow_ups])[0][0]][j]])@x for x in all_vectors]) for j,pol in enumerate(polytope_vertices)])
     old_indices=np.where([type(n_fan.vc.vectors_to_labels(v))!=type(None) for v in all_vectors])[0]
     blow_up_weights=np.delete(all_weights.T,old_indices,0)
     blow_up_vectors=np.delete(all_vectors,old_indices,0)
@@ -381,9 +464,64 @@ def Newton_Polytope(pts: ArrayLike,weights: ArrayLike)->h_polytope.HPolytope:
     - `pts (ArrayLike)`: Matrix whose rows are the rays of the toric fan.
     - `weights (ArrayLike)`: Divisor coefficients in the toric prime divisor basis.
     **Returns:**
-    - `h_polytope.HPolytope`: The Newton polytope of the divisor (a `Polytope` subclass defined by inequalities).
+    - `h_polytope.HPolytope`: The Newton polytope of the divisor (a `Polytope` subclass defined by inequalities). Its
+      lattice points are enumerated with the compiled `_box_lattice_points` (`_hpolytope`), with the same result as
+      `h_polytope.HPolytope`.
     """
-    return h_polytope.HPolytope(np.column_stack([pts,weights]).astype(int))
+    return _hpolytope(np.column_stack([pts,weights]).astype(int))
+
+def newton_polytope_vertices(pts: ArrayLike,weights: ArrayLike)->np.ndarray:
+    """
+    **Description:**
+    The vertices of `Newton_Polytope(pts, weights)` (the convex hull of the lattice points of the Newton polytope), if
+    possible without enumerating any lattice points: the vertices of {m : <m, v_i> + a_i >= 0} are computed with PPL (as
+    in `is_lattice_newton_polytope`), and if this polytope is non-empty, bounded and has integral vertices, they are the
+    vertices of the convex hull of its lattice points. Otherwise (rational vertices, empty or unbounded) `Newton_Polytope`
+    is constructed, with its errors. Only the set of vertices agrees with `Newton_Polytope(pts, weights).vertices()`, not
+    their order.
+    **Arguments:**
+    - `pts (ArrayLike)`: Matrix whose rows are the rays of the toric fan.
+    - `weights (ArrayLike)`: Divisor coefficients in the toric prime divisor basis.
+    **Raises:**
+    - `ValueError`: Raised by `Newton_Polytope`, e.g. if the polytope is unbounded, or not empty but without lattice points.
+    **Returns:**
+    - `np.ndarray`: The vertices, one per row, or an empty (0, dim) array if the divisor has no sections.
+    """
+    pts=np.asarray(pts,dtype=int)
+    weights=np.asarray(weights,dtype=int)
+    n=pts.shape[1]
+    P=ppl.C_Polyhedron(n,"universe")
+    for ray,weight in zip(pts.tolist(),weights.tolist(),strict=True):
+        P.add_constraint(ppl.Linear_Expression(ray,weight)>=0)
+    if not P.is_empty() and P.is_bounded():
+        generators=P.minimized_generators()
+        if all(g.divisor()==1 for g in generators):
+            return np.array([[int(c) for c in g.coefficients()] for g in generators],dtype=int).reshape(-1,n)
+    NP=Newton_Polytope(pts,weights)
+    if len(NP.points())==0:
+        return np.zeros((0,n),dtype=int)
+    return np.asarray(NP.vertices(),dtype=int).reshape(-1,n)
+
+def minkowski_sum_vertices(polytopes: Sequence[Polytope|ArrayLike])->np.ndarray:
+    """
+    **Description:**
+    The vertices of the Minkowski sum of polytopes, without constructing the sum as a `Polytope`, which enumerates all its
+    lattice points (as `Polytope.minkowski_sum` does): the polytopes are added one at a time, and after each step only
+    the vertices of the partial sum are kept (`_hull_data`). Only the set of vertices agrees with that of
+    `Polytope.minkowski_sum`, not their order.
+    **Arguments:**
+    - `polytopes (Sequence[Polytope|ArrayLike])`: The non-empty polytopes, or their vertices (one per row), all in the same
+      lattice.
+    **Returns:**
+    - `np.ndarray`: The vertices of the Minkowski sum, one per row.
+    """
+    vertex_sets=[np.asarray(P.vertices() if hasattr(P,"vertices") else P,dtype=int) for P in polytopes]
+    n=vertex_sets[0].shape[-1]
+    S=vertex_sets[0].reshape(-1,n)
+    for W in vertex_sets[1:]:
+        S=np.unique((S[:,None,:]+W.reshape(-1,n)[None,:,:]).reshape(-1,n),axis=0)
+        S=np.asarray(_hull_data(S)[0],dtype=int).reshape(-1,n)
+    return S
 
 def intersection_test(fan: Fan,intersection_dict: Mapping[tuple[int,...],float],divisors: Sequence[np.ndarray],target_divisors: Sequence[int]|np.ndarray)->np.ndarray:
     """

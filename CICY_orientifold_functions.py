@@ -361,6 +361,33 @@ def _newton_data(V: np.ndarray,D: np.ndarray)->tuple[h_polytope.HPolytope,np.nda
     W=np.asarray(NP.vertices(),dtype=int).reshape(-1,V.shape[1])
     return NP,W,(V@W.T+D[:,None])==0
 
+def _cached_newton_data(O: CICY_orientifold,V: np.ndarray,L: np.ndarray)->tuple[list,list[np.ndarray],list[np.ndarray]]:
+    """
+    **Description:**
+    `_newton_data(V, l)` for every row l of L, without constructing the Newton polytopes again if they are those that the
+    orientifold `O` caches (`CICY_orientifold.Newton_Polytopes`, the Newton polytopes of `O.divisors()` on
+    `O.vectors_orbifold()`), which the fixed locus, the weighted Hodge numbers and the O7 data would otherwise each
+    construct again. They are used if L is `O.divisors()`, V is `O.vectors_orbifold()` and their vertices satisfy the
+    inequalities <m, v_i> + l_i >= 0 of all rays; otherwise `_newton_data` is used.
+    **Arguments:**
+    - `O (CICY_orientifold)`: The orientifold (or a `_HypersurfaceView` of it).
+    - `V (np.ndarray)`: The rays, one per row.
+    - `L (np.ndarray)`: The divisor coefficients in the basis of the rays, one divisor per row.
+    **Returns:**
+    - `tuple[list,list[np.ndarray],list[np.ndarray]]`: The Newton polytopes, their vertices and the incidences E, one per
+      divisor, as returned by `_newton_data`.
+    """
+    V=np.asarray(V,dtype=int)
+    L=np.asarray(L,dtype=int).reshape(-1,len(V))
+    if hasattr(O,"Newton_Polytopes") and O.divisors() is not None and np.array_equal(np.asarray(O.divisors(),dtype=int),L) and np.array_equal(np.asarray(O.vectors_orbifold(),dtype=int),V):
+        NP=list(O.Newton_Polytopes())
+        W=[np.asarray(P.vertices(),dtype=int).reshape(-1,V.shape[1]) for P in NP]
+        S=[V@w.T+l[:,None] for w,l in zip(W,L)]
+        if len(NP)==len(L) and all((s>=0).all() for s in S):
+            return NP,W,[s==0 for s in S]
+    data=[_newton_data(V,l) for l in L]
+    return [d[0] for d in data],[d[1] for d in data],[d[2] for d in data]
+
 def _singular_orbits_hypersurface(V: np.ndarray,V_up: np.ndarray,r: np.ndarray,L: np.ndarray,NP: h_polytope.HPolytope,E: np.ndarray,cones_by_dim: list[np.ndarray])->list[tuple[tuple[int,...],str]]:
     """
     **Description:**
@@ -443,7 +470,7 @@ def orientifold_fixed_locus_hypersurface(O: CY_orientifold|F_Theory_Uplift,check
     if V.shape[1]!=4:
         raise ValueError("The fixed locus is only implemented for Calabi-Yau threefolds (four-dimensional ambient space).")
     L=np.asarray(O.line_bundle(),dtype=int)
-    NP,W,E=_newton_data(V,L)
+    NP,W,E=(x[0] for x in _cached_newton_data(O,V,L[None,:]))
     mu=orientifold_mod2_character(O.xi())
     odd=(V@mu)%2==1
     r=1+odd.astype(int)
@@ -534,7 +561,7 @@ def O7_holomorphic_data_hypersurface(O: CY_orientifold|F_Theory_Uplift,check: bo
     fl=_fixed_locus_hypersurface(O)
     V=np.asarray(O.vectors_orbifold(),dtype=int)
     L=np.asarray(O.line_bundle(),dtype=int)
-    _,W,E=_newton_data(V,L)
+    _,W,E=(x[0] for x in _cached_newton_data(O,V,L[None,:]))
     IN={k:v for k,v in O.intersection_numbers_orbifold().items() if min(k)>=1}
     K=np.array(list(IN),dtype=int)-1
     P=[K[:,s] for s in permutations(range(4))]
@@ -2004,7 +2031,7 @@ def orientifold_fixed_locus(O: CICY_orientifold,check: bool=True,return_chi: boo
     L=np.asarray(O.divisors(),dtype=int)
     if V.shape[1]-len(L)!=3:
         raise ValueError("The fixed locus is only implemented for Calabi-Yau threefolds (ambient dimension minus codimension 3).")
-    NP,W,E=(list(x) for x in zip(*[_newton_data(V,l) for l in L]))
+    NP,W,E=_cached_newton_data(O,V,L)
     mu=orientifold_mod2_character(O.xi())
     odd=(V@mu)%2==1
     r=1+odd.astype(int)
@@ -2136,6 +2163,42 @@ def _cayley_face_data(fan: Fan,divisors: np.ndarray,backend: str,lattice_basis: 
     vertex_sets,piece,on_cay=_cayley_vertex_data(fan,divisors)
     return piece,on_cay,_cayley_face_e(vertex_sets,backend,lattice_basis)
 
+def _orientifold_cayley_data(O: CICY_orientifold,backend: str)->tuple[list[np.ndarray],np.ndarray,np.ndarray,dict[frozenset[int],tuple[int,np.ndarray]]]:
+    """
+    **Description:**
+    The Cayley polytope data of the orbifold divisors L_1, ..., L_r of `O` on `O.orbifold_toric_fan()`, as
+    `_cayley_vertex_data` and `_cayley_face_e` without a coordinate change, but from the Newton polytopes that `O` caches
+    (`_cached_newton_data`). `hodge_numbers_weighted` and `O7_holomorphic_data` both need it; `CICY_orientifold._cayley_data`
+    caches it, so that the face E-polynomials, the expensive part, are computed only once.
+    **Arguments:**
+    - `O (CICY_orientifold)`: The orientifold.
+    - `backend (str)`: "faces", "normaliz" or "cytools" (resolved, see `_resolve_backend`).
+    **Raises:**
+    - `ValueError`: Raised if a divisor has no global sections.
+    **Returns:**
+    - `tuple`: `(vertex_sets, piece, on_cay, face_e)`: the outputs of `_cayley_vertex_data` and the face E-polynomials of
+      `_cayley_face_e`.
+    """
+    fan=O.orbifold_toric_fan()
+    V=np.asarray(fan.vectors(),dtype=int)
+    NP,W,E=_cached_newton_data(O,V,np.asarray(O.divisors(),dtype=int))
+    if any(len(P.points())==0 for P in NP):
+        raise ValueError("The divisor has no global sections.")
+    piece=np.concatenate([np.full(len(w),i,dtype=int) for i,w in enumerate(W)])
+    return W,piece,np.concatenate(E,axis=1),_cayley_face_e(W,backend)
+
+def _cayley_data(O: CICY_orientifold,backend: str)->tuple[list[np.ndarray],np.ndarray,np.ndarray,dict[frozenset[int],tuple[int,np.ndarray]]]:
+    """
+    **Description:**
+    `_orientifold_cayley_data` of `O`, cached by the orientifold (`CICY_orientifold._cayley_data`) if it caches it.
+    **Arguments:**
+    - `O (CICY_orientifold)`: The orientifold.
+    - `backend (str)`: "faces", "normaliz" or "cytools" (resolved, see `_resolve_backend`).
+    **Returns:**
+    - `tuple`: `(vertex_sets, piece, on_cay, face_e)`, see `_orientifold_cayley_data`.
+    """
+    return O._cayley_data(backend) if hasattr(O,"_cayley_data") else _orientifold_cayley_data(O,backend)
+
 def _strata_e_sum(cones_by_dim: list[np.ndarray],n: int,on_cay: np.ndarray,piece: np.ndarray,r: int,face_e: dict[frozenset[int],tuple[int,np.ndarray]],size: int)->np.ndarray:
     """
     **Description:**
@@ -2213,8 +2276,8 @@ def hodge_numbers_weighted(O: CICY_orientifold,backend: str="auto",check: bool=T
         _check_complete(fan)
     backend=_resolve_backend(backend)
     mu=orientifold_mod2_character(O.xi())
-    vertex_sets,piece,on_cay=_cayley_vertex_data(fan,L)
-    face_B=_cayley_face_e(vertex_sets,backend)
+    # the Cayley data in the lattice of B are shared with `O7_holomorphic_data` (`_cayley_data`)
+    vertex_sets,piece,on_cay,face_B=_cayley_data(O,backend)
     face_X=_cayley_face_e(vertex_sets,backend,_even_sublattice_basis(mu,n))
     if face_X.keys()!=face_B.keys():
         raise RuntimeError("The face lattices in the two lattices differ.")
@@ -2280,14 +2343,15 @@ def O7_holomorphic_data(O: CICY_orientifold,check: bool=True,backend: str="auto"
     V=np.asarray(O.vectors_orbifold(),dtype=int)
     L=np.asarray(O.divisors(),dtype=int)
     n,r=V.shape[1],len(L)
-    E=[_newton_data(V,l)[2] for l in L]
+    _,_,E=_cached_newton_data(O,V,L)
     IN={k:v for k,v in O.intersection_numbers_orbifold().items() if min(k)>=1}
     K=np.array(list(IN),dtype=int).reshape(-1,n)-1
     P=[K[:,s] for s in permutations(range(n))]
     w=np.array(list(IN.values()),dtype=float)/sum((p==K).all(axis=1) for p in P)
     T=lambda *x: float(sum((w*np.prod([x[j][p[:,j]] for j in range(n)],axis=0)).sum() for p in P))
     fan=O.orbifold_toric_fan()
-    piece,on_cay,face_e=_cayley_face_data(fan,L,_resolve_backend(backend))
+    # shared with `hodge_numbers_weighted` (`_cayley_data`)
+    _,piece,on_cay,face_e=_cayley_data(O,_resolve_backend(backend))
     cones_by_dim=[np.zeros((1,0),dtype=int)]+_cones_by_dimension(fan)
     sign=(-1)**np.add.outer(np.arange(3),np.arange(3))
     out={key:{} for key in ("p_g","chi_O","K2","components","q")}

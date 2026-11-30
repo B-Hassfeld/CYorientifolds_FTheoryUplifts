@@ -165,6 +165,7 @@ class CICY:
         self.__chern = {}
         self.__chern_in_glsm = {}
         self.__mori_cone = None
+        self.__toric_kahler_cone = None
         self.__mori_cone_not_in_basis = None
         self.__e_polynomial = None
         self.__Cayley_Polytope = None
@@ -368,7 +369,8 @@ class CICY:
         psi_a(v) >= -a^(a)_v on every ray v, the divisors sum to 1 and the support function of Nabla^* is -1 on every
         ray, so equality of the polytopes forces psi_a(v) = -a^(a)_v, and concave functions whose sum is linear on the
         cones of the face fan are linear there; conversely Newton polytopes of nef divisors add up to the one of their
-        sum. This does not need coefficients 0 and 1.
+        sum. This does not need coefficients 0 and 1. Only vertices are compared (`_polar_vertices`,
+        `_newton_polytopes_sum_vertices`), so neither polytope is constructed as a `Polytope`.
         Otherwise (no fan and Nabla not reflexive) the fan is constructed and the divisors are tested on it.
         **Returns:**
         - `bool`: Whether the divisors form a nef decomposition of the anticanonical class.
@@ -376,8 +378,8 @@ class CICY:
         if self.__is_nef_decomposition is None:
             if self.__fan is None and self.polytope().is_reflexive():
                 try:
-                    polar = np.asarray(self.polytope().dual().vertices(), dtype=int)
-                    minkowski_sum = np.asarray(self.newton_polytopes_sum().vertices(), dtype=int)
+                    polar = self._polar_vertices()
+                    minkowski_sum = self._newton_polytopes_sum_vertices()
                     self.__is_nef_decomposition = bool(np.array_equal(np.unique(polar, axis=0), np.unique(minkowski_sum, axis=0)))
                 except ValueError:
                     # a divisor without global sections is not nef
@@ -462,6 +464,39 @@ class CICY:
                 raise ValueError("A defining divisor has no global sections.")
             self.__newton_polytopes_sum = reduce(lambda P, Q: P.minkowski_sum(Q), polytopes)
         return self.__newton_polytopes_sum
+
+    def _newton_polytopes_sum_vertices(self) -> np.ndarray:
+        """
+        **Description:**
+        The vertices of the Minkowski sum of the Newton polytopes (`newton_polytopes_sum`), without constructing the sum
+        as a `Polytope` (which enumerates all its lattice points) unless it is already cached: `COF.minkowski_sum_vertices`.
+        **Raises:**
+        - `ValueError`: Raised if a defining divisor has no global sections.
+        **Returns:**
+        - `np.ndarray`: The vertices, one per row (not in the order of `newton_polytopes_sum().vertices()`).
+        """
+        if self.__newton_polytopes_sum is not None:
+            return np.asarray(self.__newton_polytopes_sum.vertices(), dtype=int)
+        polytopes = self.newton_polytopes()
+        if any(len(P.points()) == 0 for P in polytopes):
+            raise ValueError("A defining divisor has no global sections.")
+        return COF.minkowski_sum_vertices(polytopes)
+
+    def _polar_vertices(self) -> np.ndarray:
+        """
+        **Description:**
+        The vertices of the polar polytope Nabla^* = {m : <m, v> >= -1 for all v in Nabla} of the reflexive polytope Nabla
+        of the rays (`polytope`), read off from the inequalities of Nabla: each facet {x : <c, x> + 1 >= 0} of Nabla gives
+        the vertex c of Nabla^*. Unlike `polytope().dual()`, this does not construct Nabla^* as a `Polytope`, which
+        enumerates all its lattice points. If a facet of Nabla does not have this form, the vertices of `polytope().dual()`
+        are returned.
+        **Returns:**
+        - `np.ndarray`: The vertices of Nabla^*, one per row (not in the order of `polytope().dual().vertices()`).
+        """
+        ineqs = np.asarray(self.polytope().inequalities(), dtype=int)
+        if (ineqs[:, -1] == 1).all():
+            return ineqs[:, :-1]
+        return np.asarray(self.polytope().dual().vertices(), dtype=int)
 
     def newton_polytopes_conv(self) -> Polytope:
         """
@@ -1242,11 +1277,34 @@ class CICY:
         if self.__hodge_numbers_stringy is None:
             self.__hodge_numbers_stringy = self.__hodge_numbers_from_mirror()
         if self.__hodge_numbers_stringy is None:
-            cayley = self.Cayley_polytope()
-            vertices = np.asarray(cayley.vertices(), dtype=int)
+            # only the vertices of the Cayley polytope are needed, so it is not constructed as a `Polytope`
+            vertices = self._cayley_vertices()
             diamond = COF.hodge_diamond_cy4 if (self.__n == 6 and self.__r == 2 and backend != "faces") else COF.hodge_diamond_stringy
             self.__hodge_numbers_stringy = diamond(vertices, backend)
         return self.__hodge_numbers_stringy.copy()
+
+    def h11(self):
+        return self.hodge_numbers()[1,1]
+
+    def h21(self):
+        return self.hodge_numbers()[2,1]
+
+    def h12(self):
+        return self.hodge_numbers()[1,2]
+
+    def h22(self):
+        return self.hodge_numbers()[2,2]
+
+    def h31(self):
+        return self.hodge_numbers()[3,1]
+
+    def h13(self):
+        return self.hodge_numbers()[3,1]
+
+    def toric_kahler_cone(self):
+        if self.__toric_kahler_cone is None:
+            self.__toric_kahler_cone = self.mori_cone().dual()
+        return self.__toric_kahler_cone
 
     def _link_mirror(self, mirror: CICY) -> None:
         """
@@ -1275,8 +1333,8 @@ class CICY:
         if mirror is None or mirror.__hodge_numbers_stringy is None:
             return None
         try:
-            own = np.asarray(self.Cayley_polytope().vertices(), dtype=int)
-            _, dual, _, _ = COF._hd_setup(np.asarray(mirror.Cayley_polytope().vertices(), dtype=int), "cytools")
+            own = self._cayley_vertices()
+            _, dual, _, _ = COF._hd_setup(mirror._cayley_vertices(), "cytools")
         except ValueError:
             return None
         if own.shape[1] != dual.shape[1] or set(map(tuple, own.tolist())) != set(map(tuple, dual.tolist())):
@@ -1287,6 +1345,24 @@ class CICY:
         if self.__Cayley_Polytope is None:
             self.__Cayley_Polytope = COF.cayley_polytope([P.vertices() for P in self.newton_polytopes()])
         return self.__Cayley_Polytope
+
+    def _cayley_vertices(self) -> np.ndarray:
+        """
+        **Description:**
+        The vertices of the Cayley polytope Cay = conv(Delta_1 x {e_1}, ..., Delta_r x {e_r}) of the Newton polytopes
+        (`Cayley_polytope`), without constructing it as a `Polytope`, which enumerates all its lattice points. Every
+        Delta_a x {e_a} is a face of Cay (on which the a-th of the last r coordinates takes its maximum 1), so the vertices
+        of Cay are the vertices of the Delta_a (`newton_polytopes`) with e_a appended. If `Cayley_polytope` has already
+        been constructed, its vertices are returned.
+        **Returns:**
+        - `np.ndarray`: The vertices, one per row: those of Delta_1, ..., Delta_r in turn (not in the order of
+          `Cayley_polytope().vertices()`).
+        """
+        if self.__Cayley_Polytope is not None:
+            return np.asarray(self.__Cayley_Polytope.vertices(), dtype=int)
+        unit = np.eye(self.__r, dtype=int)
+        vertex_sets = [np.asarray(P.vertices(), dtype=int).reshape(-1, self.__n) for P in self.newton_polytopes()]
+        return np.vstack([np.column_stack([W, np.tile(unit[a], (len(W), 1))]) for a, W in enumerate(vertex_sets)])
 
 
 def _cone_generators(hyperplanes: np.ndarray, dim: int) -> np.ndarray:

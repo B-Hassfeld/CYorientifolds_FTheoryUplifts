@@ -105,6 +105,8 @@ class CICY_orientifold():
         self._multiplier = 6
         self.__o_planes = None
         self.__fixed_locus = {}
+        # the Cayley polytope data of the orbifold divisors, keyed by backend (see `_cayley_data`)
+        self.__cayley_data = {}
         self.__hodge_numbers_weighted=None
         self.__h_prime_is_lattice=None
         self.__is_trilayer_orientifold=None
@@ -167,15 +169,16 @@ class CICY_orientifold():
         if self.__regular:
             if construct_nef_decomposition:
                 self.__yields_nef_decomposition=False
-                KB_multiplier = COF.Newton_Polytope(orbifold_pts, self._multiplier * (np.ones(len(orbifold_pts), dtype=int) - orbifold_divisors.sum(axis=0)))
-                if len(KB_multiplier.points()) > 0:
+                # only the vertices of the Newton polytope of -6K_B are used (and whether it has lattice points), so its lattice points, about 6^dim times those of -K_B, are not enumerated if its vertices are integral (`COF.newton_polytope_vertices`)
+                KB_multiplier = COF.newton_polytope_vertices(orbifold_pts, self._multiplier * (np.ones(len(orbifold_pts), dtype=int) - orbifold_divisors.sum(axis=0)))
+                if len(KB_multiplier) > 0:
                     if NPs_orbifold is None:
                         NPs_orbifold = [COF.Newton_Polytope(orbifold_pts, L) for L in orbifold_divisors]
                     self.__Newton_Polytopes = NPs_orbifold
-                    # the normal fan of the Minkowski sum refines the normal fans of all Newton polytopes, and its support function is the sum of theirs, so COF.normal_fan treats the sum like the single Newton polytope of a hypersurface
-                    NP_sum = reduce(lambda P, Q: P.minkowski_sum(Q), NPs_orbifold)
+                    # the normal fan of the Minkowski sum refines the normal fans of all Newton polytopes, and its support function is the sum of theirs, so COF.normal_fan treats the sum like the single Newton polytope of a hypersurface. Only its vertices are used, so it is not constructed as a `Polytope` (`COF.minkowski_sum_vertices`)
+                    NP_sum = COF.minkowski_sum_vertices(NPs_orbifold)
                     # the Minkowski sum of NP_sum and KB_multiplier has the dimension of the span of the edge directions of both; constructing it as a `Polytope` would enumerate all its lattice points
-                    if np.linalg.matrix_rank(np.vstack([np.asarray(P.vertices(), dtype=int) - np.asarray(P.vertices()[0], dtype=int) for P in (NP_sum, KB_multiplier)])) == self.__dim:
+                    if np.linalg.matrix_rank(np.vstack([V - V[0] for V in (NP_sum, KB_multiplier)])) == self.__dim:
                         orbifold_pts_refined, refined_weights, normal_fan = COF.normal_fan([NP_sum, KB_multiplier], np.array([self._multiplier, 1, self._multiplier]), maximal_refinement=True, triangulate_refinement=False, return_unrefined_fan=True)
                         if orbifold_pts_refined is not None:
                             self.__yields_nef_decomposition = True
@@ -364,6 +367,25 @@ class CICY_orientifold():
             self.__hodge_numbers_weighted = COF.hodge_numbers_weighted(self, backend, method=method)
         return self.__hodge_numbers_weighted
 
+    def _cayley_data(self, backend: str) -> tuple:
+        """
+        **Description:**
+
+        Computes and caches the Cayley polytope data of the orbifold divisors on `orbifold_toric_fan()` (`COF._orientifold_cayley_data`): the vertices of their Newton polytopes, their incidences with the rays and the E-polynomials of the faces of the Cayley polytope. Both `COF.hodge_numbers_weighted` and `COF.O7_holomorphic_data` (`p_g_O7`) need them, so the face E-polynomials, the expensive part, are computed only once.
+
+        **Arguments:**
+
+        - `backend (str)`: How the h*-polynomials of the faces are obtained, "faces", "normaliz" or "cytools" (already resolved with `COF._resolve_backend`). The data are cached per backend.
+
+        **Returns:**
+
+        - `tuple`: `(vertex_sets, piece, on_cay, face_e)`, see `COF._orientifold_cayley_data`.
+
+        """
+        if backend not in self.__cayley_data:
+            self.__cayley_data[backend] = COF._orientifold_cayley_data(self, backend)
+        return self.__cayley_data[backend]
+
     def cicy(self) -> CICY:
         """
         **Description:**
@@ -527,7 +549,8 @@ class CICY_orientifold():
 
         """
         if self.__normal_fan is None:
-            self.__normal_fan = COF.normal_fan([*self.Newton_Polytopes(), COF.Newton_Polytope(self.vectors_orbifold(), self._multiplier*(1-self.divisors().sum(axis=0)))])[0]
+            # only the vertices of the Newton polytope of -6K_B are needed (`COF.newton_polytope_vertices`)
+            self.__normal_fan = COF.normal_fan([*self.Newton_Polytopes(), COF.newton_polytope_vertices(self.vectors_orbifold(), self._multiplier*(1-self.divisors().sum(axis=0)))])[0]
         return self.__normal_fan
 
     def ambient_dim(self) -> int:
