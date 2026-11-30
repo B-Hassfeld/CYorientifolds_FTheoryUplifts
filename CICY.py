@@ -936,53 +936,164 @@ class CICY:
             G = G_full
         return Cone(rays=G)
 
-    def compute_gv(self, hilbert_basis: bool = False, min_points: int = 600, max_deg: int = 2, target_points: ArrayLike | None = None,grading_vector=None) -> list:
+    def _compute_gv_gw(self, find_gv: bool, max_deg: int | None, min_points: int | None, target_points: ArrayLike | None,
+                       generators: ArrayLike | None, mori_cone_cap: bool, restrict_to_Y: bool, hilbert_basis: bool,
+                       grading_vector: ArrayLike | None, prec: int | None) -> list:
+        """
+        **Description:**
+        The shared core of `compute_gv` and `compute_gw`, whose docstrings describe the arguments. It checks the input,
+        chooses the generators of the semigroup of curve classes and the grading vector, and calls cygv through
+        `COF.compute_gv_h11` with the GLSM charge matrix of `glsm`, the intersection numbers in its basis (zero-based
+        triples if dim Y = 3, the surface form `COF.intersection_number_surfaces` if dim Y = 4) and, for r > 1, the
+        partition of the rays as nef partition. The semigroup that cygv uses consists of the non-negative integer
+        combinations of the generators (curve classes that are no such combination are never computed), truncated by
+        `max_deg`, `min_points` or `target_points`. Since cygv silently uses only the first of them that is given, in the
+        order `target_points`, `max_deg`, `min_points`, at most one is accepted here. If none is given, cygv takes the
+        generators themselves as the complete list of curve classes, the origin first, which is prepended here.
+        **Arguments:**
+        - `find_gv (bool)`: Whether to compute Gopakumar-Vafa (`True`) or Gromov-Witten (`False`) invariants.
+        - The other arguments: see `compute_gv`.
+        **Raises:**
+        - `NotImplementedError`: Raised if dim Y is not 3 or 4.
+        - `ValueError`: Raised if r > 1 and the divisors do not form a partition, if more than one of `max_deg`,
+          `min_points` and `target_points` or none of them and no `generators` are given, if `max_deg`, `min_points` or
+          `prec` is not a positive integer, if `generators`, `target_points` or `grading_vector` is not an integer array of
+          the right shape, if there is no nonzero generator, if no grading vector is found, or if the grading vector is
+          not positive on every nonzero generator and target point.
+        **Returns:**
+        - `list`: The output of cygv, see `compute_gv` and `compute_gw`.
+        """
+        d, h = self.dim(), self.__N - self.__n
+        kind = "Gopakumar-Vafa" if find_gv else "Gromov-Witten"
+        if d not in (3, 4):
+            raise NotImplementedError(f"{kind} invariants are only implemented for threefolds and fourfolds.")
+        if self.__r > 1 and not self.is_partition():
+            raise ValueError(f"The divisors must form a (nef) partition to compute {kind} invariants.")
+        # truncation of the semigroup: at most one of max_deg, min_points and target_points
+        for name, value in (("max_deg", max_deg), ("min_points", min_points), ("prec", prec)):
+            if value is not None and (isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)) or value < 1):
+                raise ValueError(f"`{name}` must be a positive integer, got {value!r}.")
+        if target_points is not None:
+            target_points = _integer_rows(target_points, h, "target_points")
+        given = [name for name, value in (("max_deg", max_deg), ("min_points", min_points), ("target_points", target_points))
+                 if value is not None]
+        if len(given) > 1:
+            raise ValueError(f"At most one of `max_deg`, `min_points` and `target_points` can be given, got {', '.join(given)} "
+                             "(cygv would silently use only the first of target_points, max_deg, min_points).")
+        if not given and generators is None:
+            raise ValueError("Give one of `max_deg`, `min_points` and `target_points`, or the complete list of curve classes "
+                             "as `generators`.")
+        # generators of the semigroup of curve classes, in the coordinates dual to the rows of glsm()
+        cone = None
+        if generators is not None:
+            gens = _integer_rows(generators, h, "generators")
+        else:
+            cone = self.mori_cone_cap(in_basis=True, restrict_to_Y=restrict_to_Y) if mori_cone_cap else self.mori_cone()
+            gens = _integer_rows(cone.hilbert_basis() if hilbert_basis else cone.rays(), h, "the generators of the Mori cone")
+        gens = np.unique(gens[gens.any(axis=1)], axis=0)
+        if len(gens) == 0:
+            raise ValueError("There is no nonzero generator.")
+        # grading vector: positive on every nonzero generator and target point, as cygv requires
+        if grading_vector is None:
+            grading_vector = (Cone(rays=gens) if cone is None else cone).find_grading_vector()
+            if grading_vector is None:
+                raise ValueError("No grading vector was found for the cone of the generators.")
+        grading_vector = _integer_rows(grading_vector, h, "grading_vector")
+        if grading_vector.shape[0] != 1:
+            raise ValueError(f"`grading_vector` must be a single vector with {h} entries.")
+        grading_vector = grading_vector[0]
+        if ((gens @ grading_vector) <= 0).any():
+            raise ValueError("The grading vector must have a positive inner product with every nonzero generator.")
+        if target_points is not None:
+            degrees = target_points @ grading_vector
+            if ((degrees < 0) | ((degrees == 0) & target_points.any(axis=1))).any():
+                raise ValueError("The grading vector must have a positive inner product with every nonzero target point.")
+        if not given:
+            # the complete list of curve classes, which cygv requires to start with the origin
+            gens = np.vstack([np.zeros((1, h), dtype=np.int64), gens])
+        Q = self.glsm()
+        IN = self.intersection_numbers(in_glsm_basis=True)
+        if d == 3:
+            intnums = {tuple(int(i) - 1 for i in key): val for key, val in IN.items()}
+        else:
+            intnums = COF.intersection_number_surfaces(IN, h)[0]
+        nefpart = None if self.__r == 1 else [np.flatnonzero(div).tolist() for div in self.__divisors]
+        return COF.compute_gv_h11(gens, grading_vector, Q, intnums, gw=not find_gv,
+                                  max_deg=None if max_deg is None else int(max_deg),
+                                  min_points=None if min_points is None else int(min_points),
+                                  target_points=target_points, nefpart=nefpart,
+                                  prec=None if prec is None else int(prec))
+
+    def compute_gv(self, *, max_deg: int | None = None, min_points: int | None = None, target_points: ArrayLike | None = None,
+                   generators: ArrayLike | None = None, mori_cone_cap: bool = True, restrict_to_Y: bool = True,
+                   hilbert_basis: bool = True, grading_vector: ArrayLike | None = None, prec: int | None = None) -> list:
         """
         **Description:**
         Genus-zero Gopakumar-Vafa invariants of Y by the HKTY procedure of `cygv.compute_gv`, as `compute_d7_gv` of
-        `FT_CY.F_Theory_Uplift`: the curve classes are the lattice points of the Mori cone `mori_cone` in the GLSM
-        basis of `glsm`, graded by `Cone.find_grading_vector`, and the intersection numbers are those of
-        `intersection_numbers(in_glsm_basis=True)`, converted to zero-based triples if dim Y = 3 and to the surface
-        form `COF.intersection_number_surfaces` (D_a D_b paired with two basis divisors) if dim Y = 4. For codimension
-        r > 1 the divisors must form a partition (`is_partition`), which is passed as the nef partition; the result is
-        only meaningful if it is a nef partition (`is_nef_partition`).
+        `CICY_orientifold`, generalizing `CalabiYau.compute_gvs` of CYTools to complete intersections. The curve classes
+        are written in the coordinates dual to the rows of the GLSM charge matrix `glsm` (those of `mori_cone`), and the
+        intersection numbers are those of `intersection_numbers(in_glsm_basis=True)`. For codimension r > 1 the divisors
+        must form a partition (`is_partition`), which is passed as the nef partition; the result is only meaningful if it
+        is a nef partition (`is_nef_partition`).
+        cygv computes the invariants of the non-negative integer combinations of the generators only, so classes that are
+        no such combination are missed. By default the generators are the Hilbert basis of the Mori cone cap
+        `mori_cone_cap`, i.e. all lattice points of the cap are reached; the cap contains every curve class of Y and is
+        smaller than the toric Mori cone `mori_cone` of the ambient phase. Exactly one of `max_deg`, `min_points` and
+        `target_points` truncates the computation; if none is given, `generators` is the complete list of curve classes.
         **Arguments:**
-        - `hilbert_basis (bool)`: Whether to use the Hilbert basis of the Mori cone instead of its rays as generators.
-          Defaults to `False`.
-        - `min_points (int)`: Minimal number of curve classes to compute, see `cygv.compute_gv`. Defaults to `600`.
-        - `max_deg (int)`: Maximal degree with respect to the grading vector. Defaults to `2`.
-        - `target_points (ArrayLike | None)`: Curve classes to compute the invariants for, see `cygv.compute_gv`.
-          Defaults to `None`.
+        - `max_deg (int | None)`: Compute all classes of the semigroup up to this degree with respect to the grading
+          vector. Defaults to `None`.
+        - `min_points (int | None)`: Compute all classes of the semigroup up to the smallest degree at which there are at
+          least this many (including the origin). Defaults to `None`.
+        - `target_points (ArrayLike | None)`: Compute the invariants of these curve classes, and of the classes needed for
+          them. Defaults to `None`.
+        - `generators (ArrayLike | None)`: Generators of the semigroup of curve classes, one per row, used instead of those
+          of the Mori cone (`mori_cone_cap`, `restrict_to_Y` and `hilbert_basis` are then ignored). Without `max_deg`,
+          `min_points` and `target_points` they are the complete list of curve classes. Defaults to `None`.
+        - `mori_cone_cap (bool)`: Whether to take the generators from the Mori cone cap `mori_cone_cap` instead of the
+          toric Mori cone `mori_cone`. Defaults to `True`.
+        - `restrict_to_Y (bool)`: See `mori_cone_cap`; ignored for the toric Mori cone. Defaults to `True`.
+        - `hilbert_basis (bool)`: Whether to use the Hilbert basis of the cone (all of its lattice points are reached)
+          instead of its rays as generators (only their non-negative integer combinations are reached). Defaults to
+          `True`.
+        - `grading_vector (ArrayLike | None)`: An integer vector with positive inner product with every nonzero
+          generator (and target point). Defaults to `None`, in which case `Cone.find_grading_vector` of the cone of the
+          generators is used.
+        - `prec (int | None)`: Number of bits of floating-point precision; `None` uses exact rational arithmetic, which
+          cygv recommends since too low a precision makes the computation fail. Defaults to `None`.
         **Raises:**
         - `NotImplementedError`: Raised if dim Y is not 3 or 4.
-        - `ValueError`: Raised if r > 1 and the divisors do not form a partition.
+        - `ValueError`: Raised if r > 1 and the divisors do not form a partition, or if the input is invalid (see
+          `_compute_gv_gw`), e.g. if more than one of `max_deg`, `min_points` and `target_points` is given.
         **Returns:**
         - `list`: The output of `cygv.compute_gv`: pairs `(curve class, invariant)` if dim Y = 3, and
           `((curve class, surface index), invariant)` if dim Y = 4, with the surface indices of
-          `COF.intersection_number_surfaces`.
+          `COF.intersection_number_surfaces`. The invariants are integers; classes with vanishing invariant are omitted.
         """
-        if self.dim() not in (3, 4):
-            raise NotImplementedError("Gopakumar-Vafa invariants are only implemented for threefolds and fourfolds.")
-        if self.__r > 1 and not self.is_partition():
-            raise ValueError("The divisors must form a (nef) partition to compute Gopakumar-Vafa invariants.")
-        mori = self.mori_cone()
-        gens = mori.hilbert_basis() if hilbert_basis else mori.rays()
-        Q = self.glsm()
-        IN = self.intersection_numbers(in_glsm_basis=True)
-        # IN_GV={}
-        # for k,v in IN.items():
-        #     t=tuple(np.array(k)-1)
-        #     IN_GV[t]=v
-        if self.dim() == 3:
-            intnums = {tuple(int(i) - 1 for i in key): val for key, val in IN.items()}
-        else:
-            intnums = COF.intersection_number_surfaces(IN, Q.shape[0])[0]
-        nefpart = None if self.__r == 1 else [np.flatnonzero(d) for d in self.__divisors]
-        if grading_vector is None:
-            grading_vector=mori.find_grading_vector()
-        return COF.compute_gv_h11(generators=gens, grading_vector=grading_vector, q=Q, intnums=intnums,max_deg=max_deg, min_points=min_points, target_points=target_points, nefpart=nefpart)
-        # return cygv.compute_gv(generators=gens, grading_vector=mori.find_grading_vector(), q=Q, intnums=intnums,
-                            #    max_deg=max_deg, min_points=min_points, target_points=target_points, nefpart=nefpart)
+        return self._compute_gv_gw(True, max_deg, min_points, target_points, generators, mori_cone_cap, restrict_to_Y,
+                                   hilbert_basis, grading_vector, prec)
+
+    def compute_gw(self, *, max_deg: int | None = None, min_points: int | None = None, target_points: ArrayLike | None = None,
+                   generators: ArrayLike | None = None, mori_cone_cap: bool = True, restrict_to_Y: bool = True,
+                   hilbert_basis: bool = True, grading_vector: ArrayLike | None = None, prec: int | None = None) -> list:
+        """
+        **Description:**
+        Genus-zero Gromov-Witten invariants of Y by the HKTY procedure of `cygv.compute_gw`, as `CalabiYau.compute_gws`
+        of CYTools. The curve classes, generators, grading and truncation are as in `compute_gv`.
+        **Arguments:**
+        - All arguments as in `compute_gv`. With `prec`, cygv also sets the global precision of mpmath, and too low a
+          precision silently gives wrong invariants.
+        **Raises:**
+        - `NotImplementedError`: Raised if dim Y is not 3 or 4.
+        - `ValueError`: Raised if r > 1 and the divisors do not form a partition, or if the input is invalid (see
+          `_compute_gv_gw`).
+        **Returns:**
+        - `list`: The output of `cygv.compute_gw`: pairs `(curve class, invariant)` if dim Y = 3, and
+          `((curve class, surface index), invariant)` if dim Y = 4. The invariants are `fractions.Fraction`s, or
+          `mpmath.mpf`s with `prec`.
+        """
+        return self._compute_gv_gw(False, max_deg, min_points, target_points, generators, mori_cone_cap, restrict_to_Y,
+                                   hilbert_basis, grading_vector, prec)
 
     def chi(self) -> int:
         """
@@ -1363,6 +1474,31 @@ class CICY:
         unit = np.eye(self.__r, dtype=int)
         vertex_sets = [np.asarray(P.vertices(), dtype=int).reshape(-1, self.__n) for P in self.newton_polytopes()]
         return np.vstack([np.column_stack([W, np.tile(unit[a], (len(W), 1))]) for a, W in enumerate(vertex_sets)])
+
+
+def _integer_rows(A: ArrayLike, ncols: int, name: str) -> np.ndarray:
+    """
+    **Description:**
+    Checks that `A` is a non-empty integer vector, or array of vectors (one per row), with `ncols` entries each, and
+    returns it as a two-dimensional int64 array, as cygv reads its vector arguments (it converts them with `dtype=int`,
+    which would silently truncate non-integer entries).
+    **Arguments:**
+    - `A (ArrayLike)`: The vector or vectors.
+    - `ncols (int)`: The number of entries of each vector.
+    - `name (str)`: The name of the argument, for the error message.
+    **Raises:**
+    - `ValueError`: Raised if `A` is empty, not numeric, not integral or of the wrong shape.
+    **Returns:**
+    - `np.ndarray`: The vectors, one per row, as an int64 array of shape (k, ncols).
+    """
+    A = np.asarray(A)
+    if A.ndim == 1:
+        A = A.reshape(1, -1)
+    if (A.ndim != 2 or A.size == 0 or A.shape[1] != ncols or not np.issubdtype(A.dtype, np.number)
+            or np.iscomplexobj(A) or not np.isfinite(A).all() or not np.array_equal(A, np.rint(A))):
+        raise ValueError(f"`{name}` must be a non-empty integer array with {ncols} entries per row, got an array of "
+                         f"shape {A.shape} and dtype {A.dtype}.")
+    return np.rint(A).astype(np.int64)
 
 
 def _cone_generators(hyperplanes: np.ndarray, dim: int) -> np.ndarray:

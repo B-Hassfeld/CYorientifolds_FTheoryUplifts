@@ -52,7 +52,7 @@ from scipy.spatial import ConvexHull
 # CYTools imports
 from cytools import h_polytope, Polytope
 from cytools.vector_config.fan import Fan
-from cygv import compute_gv
+from cygv import compute_gv, compute_gw
 from numpy.typing import ArrayLike
 # helper modules (in the same order as in `Uplift_functions`, so that the copies below see the same names)
 from .Utility_functions.matrix_utilities import *
@@ -1494,24 +1494,48 @@ def project_points(points, u):
     sheared = points - np.outer(points[:, k] / u[k], u)
     return np.delete(sheared, k, axis=1)
 
-def compute_gv_h11(generators, grading_vector, q, intnums, **kwargs):
-    """compute_gv, but with h11 taken from q.shape[0] instead of the largest index in intnums."""
+def compute_gv_h11(generators, grading_vector, q, intnums, gw: bool = False, **kwargs):
+    """
+    **Description:**
+    `cygv.compute_gv` (or `cygv.compute_gw` with `gw=True`), but with h11 taken from q.shape[0] instead of the largest
+    index in `intnums` for threefolds: if the largest index occurring in a nonzero intersection number is m < h11 - 1,
+    the basis indices m and h11 - 1 are swapped in all inputs (a relabelling of the basis) and swapped back in the curve
+    classes of the output. For CYs of dimension > 3 the keys of `intnums` are (surface index, i, j) and cygv takes the
+    number of reference surfaces from the first entries, so all arguments are passed on unchanged (as in
+    `CICY_orientifold.compute_d7_gv`). As in cygv, the CY is a threefold iff dim X - codim = 3 with
+    dim X = q.shape[1] - q.shape[0] and codim = len(nefpart), or 1 without a nef partition.
+    **Arguments:**
+    - `generators`, `grading_vector`, `q`, `intnums`: As for `cygv.compute_gv`.
+    - `gw (bool)`: Whether to compute Gromov-Witten invariants (`cygv.compute_gw`) instead of Gopakumar-Vafa
+      invariants. Defaults to `False`.
+    - `**kwargs`: Passed on to cygv (`max_deg`, `min_points`, `target_points`, `nefpart`, `prec`).
+    **Raises:**
+    - `ValueError`: Raised for a threefold if all intersection numbers vanish.
+    **Returns:**
+    - `list`: The output of cygv, pairs `(curve class, invariant)` for threefolds and
+      `((curve class, surface index), invariant)` otherwise.
+    """
+    fct = compute_gw if gw else compute_gv
     q = np.asarray(q)
     h11 = q.shape[0]
+    nefpart = kwargs.get("nefpart")
+    codim = 1 if nefpart is None or len(nefpart) == 0 else len(nefpart)
+    if q.shape[1] - h11 - codim != 3:
+        return fct(generators, grading_vector, q, intnums, **kwargs)
     intnums = {k: v for k, v in intnums.items() if v != 0}
+    if not intnums:
+        raise ValueError("All intersection numbers vanish.")
     m = max(i for k in intnums for i in k)
     if m == h11 - 1:
-        return compute_gv(generators, grading_vector, q, intnums, **kwargs)
+        return fct(generators, grading_vector, q, intnums, **kwargs)
     perm = np.arange(h11)
     perm[[m, h11 - 1]] = perm[[h11 - 1, m]]        # transposition, so perm is its own inverse
     intnums = {tuple(sorted(int(perm[i]) for i in k)): v for k, v in intnums.items()}
     if kwargs.get("target_points") is not None:
         kwargs["target_points"] = np.atleast_2d(kwargs["target_points"])[:, perm]
-    res = compute_gv(np.asarray(generators)[:, perm], np.asarray(grading_vector)[perm], q[perm], intnums, **kwargs)
+    res = fct(np.asarray(generators)[:, perm], np.asarray(grading_vector)[perm], q[perm], intnums, **kwargs)
     back = lambda v: tuple(int(x) for x in np.asarray(v)[perm])
-    if res and isinstance(res[0][0][0], tuple):     # non-threefold output: ((v, c), gv)
-        return [((back(v), c), gv) for (v, c), gv in res]
-    return [(back(v), gv) for v, gv in res]
+    return [(back(v), inv) for v, inv in res]
 
 def cayley_polytope(polytopes):
     """
